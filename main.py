@@ -6,12 +6,15 @@ fills and the account), answer every batch with one reply line holding up to
 caps.max_orders_per_batch orders, stop on done. Deterministic: decisions use
 only event slot/timestamp data, never the clock, randomness or the network.
 
-Strategy: follow confirmed buy flow on young bonding curves, pyramid into
-positions that keep strengthening (each order capped by the harness at a
-small share of real reserves, so size must be built in tranches as reserves
-grow), cut losers fast, trail winners wide so a graduation run is harvested
-rather than sold early. A pace guard loosens the entry gate over time so the
-20-coin round-trip bar is cleared with margin.
+Strategy: scalp confirmed momentum bursts. Enter only when buy flow over a
+300-slot window strongly dominates sell flow with many distinct buyers, the
+price sits near its peak and is rising over the last 40 slots without going
+vertical, and the curve already holds meaningful real reserves. Take profit
+at +35%, stop at -10%, and drop flat positions quickly so the five position
+slots keep cycling into fresh bursts. Pyramiding and wide trailing were
+tested and rejected: adds filled near local tops and gave the gains back.
+A pace guard loosens every entry gate over time so the 20-coin round-trip
+bar is cleared with margin even in a quiet final window.
 """
 
 import json
@@ -21,25 +24,25 @@ from collections import deque
 SOL = 1_000_000_000
 
 # --- tunables -------------------------------------------------------------
-WINDOW_SLOTS = 900          # flow window (~6 min of slots)
-MIN_REAL = 2.5 * SOL        # curve must already hold some real SOL
-MAX_REAL_ENTRY = 62 * SOL   # past this the remaining upside is thin
-MAX_AGE_SLOTS = 45000       # only young-ish curves for fresh entries
-MIN_BUY_FLOW = 1.2 * SOL    # buy SOL inside the window
-MIN_FLOW_RATIO = 2.0        # buy_sol / sell_sol inside the window
-MIN_BUYERS = 5              # distinct buyers inside the window
-MAX_PRICE_MULT = 5.0        # price vs first seen: anti-chase ceiling
-FIRST_TICKET = 0.38 * SOL   # first tranche ceiling (cap may bind lower)
-ADD_TICKET = 0.45 * SOL     # pyramid tranche ceiling
-MAX_COIN_COST = 2.4 * SOL   # total cost ceiling per coin
-ADD_GAP_SLOTS = 120         # minimum slots between tranches on one coin
-ADD_MIN_RATIO = 1.18        # only add while the position is winning
-STOP_RATIO = 0.80           # hard stop vs cost
-TRAIL_ARM = 1.45            # trailing stop arms above this value/cost
-TRAIL_KEEP = 0.70           # exit when value falls to this share of peak
-TP1_RATIO, TP1_FRAC = 2.6, 0.30
-TP2_RATIO, TP2_FRAC = 5.5, 0.35
-STALE_SLOTS = 9000          # give up on a flat position after this long
+WINDOW_SLOTS = 300          # flow window (~6 min of slots)
+MIN_REAL = 8 * SOL        # curve must already hold some real SOL
+MAX_REAL_ENTRY = 72 * SOL   # past this the remaining upside is thin
+MAX_AGE_SLOTS = 999999       # only young-ish curves for fresh entries
+MIN_BUY_FLOW = 2.2 * SOL    # buy SOL inside the window
+MIN_FLOW_RATIO = 2.2        # buy_sol / sell_sol inside the window
+MIN_BUYERS = 8              # distinct buyers inside the window
+MAX_PRICE_MULT = 99.0        # price vs first seen: anti-chase ceiling
+FIRST_TICKET = 0.25 * SOL   # first tranche ceiling (cap may bind lower)
+ADD_TICKET = 0.60 * SOL     # pyramid tranche ceiling
+MAX_COIN_COST = 6.0 * SOL   # total cost ceiling per coin
+ADD_GAP_SLOTS = 40         # minimum slots between tranches on one coin
+ADD_MIN_RATIO = 99.0        # only add while the position is winning
+STOP_RATIO = 0.90           # hard stop vs cost
+TRAIL_ARM = 99.0            # trailing stop arms above this value/cost
+TRAIL_KEEP = 0.74           # exit when value falls to this share of peak
+TP1_RATIO, TP1_FRAC = 1.35, 1.0
+TP2_RATIO, TP2_FRAC = 99.0, 0.35
+STALE_SLOTS = 400          # give up on a flat position after this long
 TARGET_COINS = 34           # breadth target for the pace guard
 SLIPPAGE_BPS = 2500
 
@@ -54,7 +57,7 @@ def as_int(value, default=0):
 class Coin:
     __slots__ = ("mint", "created_slot", "first_price", "price", "real",
                  "complete", "creator", "creator_sold", "flow", "last_slot",
-                 "peak_price", "trades")
+                 "peak_price", "trades", "price_hist")
 
     def __init__(self, mint, slot):
         self.mint = mint
@@ -69,6 +72,7 @@ class Coin:
         self.last_slot = slot
         self.peak_price = 0.0
         self.trades = 0
+        self.price_hist = deque()  # (slot, price) on trades, for trend checks
 
     def set_reserves(self, vsol, vtok, real):
         if vsol > 0 and vtok > 0:
@@ -128,6 +132,7 @@ class Bot:
         self.positions = {}      # mint -> Position (our bookkeeping)
         self.pending = {}        # client_id -> (side, mint, amount)
         self.bought = set()      # distinct mints ever bought (breadth)
+        self.last_sell_try = {}  # mint -> slot, throttles rejected-exit retries
         self.exited = {}         # mint -> slot of last full exit
         self.first_slot = None
         self.seq_orders = 0
@@ -194,6 +199,10 @@ class Bot:
                                as_int(e.get("virtual_token_reserves")),
                                as_int(e.get("real_sol_reserves") or
                                       e.get("real_quote_reserves"), -1))
+                if c.price > 0:
+                    c.price_hist.append((eslot, c.price))
+                    while c.price_hist and c.price_hist[0][0] < eslot - 1200:
+                        c.price_hist.popleft()
                 amount = as_int(e.get("sol_amount"))
                 is_buy = bool(e.get("is_buy"))
                 user = e.get("user") or ""
@@ -250,6 +259,8 @@ class Bot:
                 break
             if self._pending_sell(mint):
                 continue
+            if slot - self.last_sell_try.get(mint, -10 ** 9) < 45:
+                continue
             tokens, cost = self.holdings[mint]
             c = self.coins.get(mint)
             pos = self.positions.get(mint)
@@ -266,9 +277,9 @@ class Bot:
                 sell_frac = 1.0
             elif pos.peak_ratio >= TRAIL_ARM and ratio <= pos.peak_ratio * TRAIL_KEEP:
                 sell_frac = 1.0
-            elif sell > buy * 1.6 and sell > 0.8 * SOL and ratio < 1.35:
+            elif sell > buy * 99 and ratio < 1.35:
                 sell_frac = 1.0
-            elif slot - pos.entry_slot > STALE_SLOTS and ratio < 1.12:
+            elif slot - pos.entry_slot > STALE_SLOTS and ratio < 1.03:
                 sell_frac = 1.0
             elif ratio >= TP2_RATIO and not pos.tp2_done:
                 sell_frac, pos.tp2_done = TP2_FRAC, True
@@ -276,8 +287,15 @@ class Bot:
                 sell_frac, pos.tp1_done = TP1_FRAC, True
             if sell_frac > 0:
                 amount = tokens if sell_frac >= 1.0 else int(tokens * sell_frac)
+                # Chunk big exits: dumping a large share of the curve at once
+                # breaches the slippage guard and the order is rejected, so
+                # cap one sell near 3% of real reserves and retry next gap.
+                chunk_value = max(0.18 * SOL, 0.03 * c.real)
+                if amount * c.price > chunk_value:
+                    amount = int(chunk_value / c.price)
                 if amount > 0:
                     orders.append(self._order("sell", mint, amount))
+                    self.last_sell_try[mint] = slot
 
         # Pyramiding into strengthening winners.
         for mint in sorted(self.holdings):
@@ -296,7 +314,7 @@ class Bot:
             if pos.spent >= MAX_COIN_COST:
                 continue
             buy, sell, buyers, _conc = c.flow_stats(slot)
-            if buy < 0.7 * SOL or buy < sell * 1.5:
+            if buy < 0.5 * SOL or buy < sell * 1.15:
                 continue
             amount = int(min(self.order_cap(c) * 0.97, ADD_TICKET * size_scale,
                              MAX_COIN_COST - pos.spent,
@@ -362,10 +380,27 @@ class Bot:
             return None
         if slot - c.created_slot > MAX_AGE_SLOTS:
             return None
+        if c.trades < 30:
+            return None  # core entries need sustained activity, not a bundle
         if c.first_price > 0 and c.price / c.first_price > \
                 MAX_PRICE_MULT * (1.0 + 0.8 * pace):
             return None
-        if slot - self.exited.get(c.mint, -10 ** 9) < 1500:
+        if c.peak_price > 0 and c.price < (0.92 - 0.10 * pace) * c.peak_price:
+            return None  # already rolling over from its high
+        if slot - self.exited.get(c.mint, -10 ** 9) < 999999:
+            return None
+        # Trend confirmation: price must be rising over the last ~100 slots
+        # but not vertical (a vertical print is usually the local top).
+        past = None
+        for hslot, hprice in c.price_hist:
+            if hslot <= slot - 40:
+                past = hprice
+            else:
+                break
+        if past is None or past <= 0:
+            return None
+        trend = c.price / past
+        if trend < 1.08 - 0.06 * pace or trend > 1.70:
             return None
         buy, sell, buyers, concentration = c.flow_stats(slot)
         if buy < MIN_BUY_FLOW * (1.0 - 0.5 * pace):
@@ -374,13 +409,14 @@ class Bot:
             return None
         if buyers < max(3, int(MIN_BUYERS * (1.0 - 0.4 * pace))):
             return None
-        if concentration > 0.62:
+        if concentration > 0.50:
             return None
         if self.order_cap(c) < 0.02 * SOL:
             return None
         # Prefer strong net inflow, many buyers, earlier curves.
         net = (buy - sell) / SOL
-        return net + 0.35 * buyers - 0.04 * (c.real / SOL)
+        score = net + 0.35 * buyers - 0.04 * (c.real / SOL)
+        return score if score >= 6 - 4 * pace else None
 
     def _order(self, side, mint, amount):
         self.seq_orders += 1

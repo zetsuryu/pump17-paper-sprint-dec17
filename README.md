@@ -11,14 +11,14 @@ Entry for the make.fun bounty
 Deterministic stdlib-Python bot for the `agent-fun/replay/v2` protocol
 (hello / batch / orders, decisions keyed only on event slot data):
 
-- Follows confirmed buy flow on young bonding curves (net inflow, many
-  distinct buyers, no single-buyer dominance, creator not dumping,
-  anti-chase price ceiling).
-- Pyramids in tranches into strengthening winners, since each order is
-  capped at a small share of real reserves; size is built as reserves grow.
-- Cuts losers fast, partial take-profits on big winners, wide trailing stop
-  so graduation runs are harvested instead of sold early.
-- Pace guard loosens the entry gate if breadth lags, to clear the
+- Scalps confirmed momentum bursts: buy flow dominating sell flow over a
+  300-slot window, many distinct buyers, no single-buyer dominance, creator
+  not dumping, price near its peak and rising over the last 40 slots
+  without going vertical, on curves already holding real reserves.
+- Fixed exits: take profit at +35%, stop at -10%, flat positions dropped
+  quickly so the five position slots keep cycling. Chunked exits with a
+  retry cooldown avoid slippage rejections on large sells.
+- Pace guard loosens every entry gate if breadth lags, to clear the
   20-coin round-trip bar with margin; ticket size shrinks under drawdown.
 
 Run: `python3 main.py` (speaks newline-delimited JSON on stdin/stdout).
